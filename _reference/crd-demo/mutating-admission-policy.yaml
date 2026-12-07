@@ -1,0 +1,28 @@
+# MutatingAdmissionPolicy 示例：给 Demo 资源自动加上一个标签。
+# 用法：kubectl apply -f mutating-admission-policy.yaml -f mutating-admission-policy-binding.yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: demo-policy.example.com
+spec:
+  failurePolicy: Fail
+  # 这个字段是必填的。Never 表示只执行一次；IfNeeded 表示后面的准入策略修改了对象时可以再次执行。
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+    - apiGroups:   ["example.com"]
+      apiVersions: ["v1"]
+      operations:  ["CREATE", "UPDATE"]
+      resources:   ["demos"]
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      # CEL 表达式：返回要合并到对象上的内容。
+      # 嵌套字段必须写成"从根类型出发的路径"，例如 Object.metadata{...}、Object.spec{...}；
+      # 写成 Object{metadata: Object{...}} 会被 API Server 以类型不匹配拒绝。
+      expression: >-
+        Object{
+          metadata: Object.metadata{
+            labels: {"example.com/managed": "true"}
+          }
+        }

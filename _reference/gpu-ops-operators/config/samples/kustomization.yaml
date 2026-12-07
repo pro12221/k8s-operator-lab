@@ -1,0 +1,5 @@
+## Append samples of your project ##
+resources:
+- oversell_v1_oversellpolicy.yaml
+- defrag_v1_gpudefragpolicy.yaml
+# +kubebuilder:scaffold:manifestskustomizesamples

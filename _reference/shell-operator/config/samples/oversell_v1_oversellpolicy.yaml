@@ -1,0 +1,11 @@
+apiVersion: oversell.example.com/v1
+kind: OversellPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: shell-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: oversellpolicy-sample
+spec:
+  nodeSelector:
+    oversell: "true"
+  cpuOvercommit: 100

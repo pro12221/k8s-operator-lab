@@ -1,0 +1,53 @@
+# 课程第 11 集的部署清单，内容与课程一致（ServiceAccount、ClusterRole、ClusterRoleBinding、Deployment）。
+# 用法：kubectl apply -f ingressmanager/manifests/
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ingress-manager-sa
+  namespace: default
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ingress-manager-role
+rules:
+- apiGroups: [""]
+  resources: [services]
+  verbs: [list, watch]
+- apiGroups: [networking.k8s.io]
+  resources: [ingresses]
+  verbs: [list, watch, create, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ingress-manager-rb
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ingress-manager-role
+subjects:
+- kind: ServiceAccount
+  name: ingress-manager-sa
+  namespace: default
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app: ingress-manager
+  name: ingress-manager
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ingress-manager
+  template:
+    metadata:
+      labels:
+        app: ingress-manager
+    spec:
+      serviceAccountName: ingress-manager-sa
+      containers:
+      - name: ingress-manager
+        image: ingress-manager:1.0.0

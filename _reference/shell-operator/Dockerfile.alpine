@@ -1,0 +1,8 @@
+# kubebuilder 生成的 Dockerfile 使用 gcr.io/distroless/static:nonroot 作为最终镜像，
+# 这台机器访问不了 gcr.io，所以换成 alpine。程序本身是静态编译的，不依赖基础镜像里的任何库。
+FROM alpine:3.21
+WORKDIR /
+COPY manager /manager
+# 65532 是 distroless 的 nonroot 用户使用的 UID，这里保持一致。
+USER 65532:65532
+ENTRYPOINT ["/manager"]

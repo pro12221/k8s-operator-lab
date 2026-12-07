@@ -1,0 +1,15 @@
+# Go 编译产物
+*.exe
+*.exe~
+*.test
+*.out
+bin/
+
+# 集群凭证，不要提交
+*.kubeconfig
+kubeconfig-*
+
+# 编辑器
+.idea/
+.vscode/
+*.swp

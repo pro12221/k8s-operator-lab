@@ -1,0 +1,281 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.21.0
+  name: gpudefragpolicies.defrag.example.com
+spec:
+  group: defrag.example.com
+  names:
+    kind: GPUDefragPolicy
+    listKind: GPUDefragPolicyList
+    plural: gpudefragpolicies
+    shortNames:
+    - gdp
+    singular: gpudefragpolicy
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.fragmentationThresholdPercent
+      name: Threshold
+      type: integer
+    - jsonPath: .spec.dryRun
+      name: DryRun
+      type: boolean
+    - jsonPath: .status.fragmentPercent
+      name: Fragment
+      type: integer
+    - jsonPath: .status.projectedPercent
+      name: Projected
+      type: integer
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1
+    schema:
+      openAPIV3Schema:
+        description: GPUDefragPolicy is the Schema for the gpudefragpolicies API.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of GPUDefragPolicy
+            properties:
+              dryRun:
+                default: true
+                description: dryRun computes and reports the plan but never cordons
+                  a node or calls the Eviction API.
+                type: boolean
+              eviction:
+                description: |-
+                  eviction controls real evictions. Pods are only evicted when dryRun is false
+                  and eviction.enabled is true.
+                properties:
+                  enabled:
+                    default: false
+                    description: enabled is the master switch for real evictions.
+                    type: boolean
+                  maxPerNode:
+                    default: 1
+                    description: maxPerNode is the maximum number of pods evicted
+                      from one node in a single reconcile.
+                    format: int32
+                    maximum: 50
+                    minimum: 1
+                    type: integer
+                type: object
+              fragmentationThresholdPercent:
+                description: |-
+                  fragmentationThresholdPercent is the GPU usage percentage below which a node with at
+                  least one GPU pod counts as fragmented. 50 means "a node that uses less than half of its GPUs".
+                format: int32
+                maximum: 100
+                minimum: 1
+                type: integer
+              gpuResourceName:
+                default: nvidia.com/gpu
+                description: gpuResourceName is the extended resource that counts
+                  as one GPU.
+                pattern: ^[a-z0-9.-]+/[a-z0-9.-]+$
+                type: string
+              nodeSelector:
+                additionalProperties:
+                  type: string
+                description: nodeSelector selects the GPU nodes this policy looks
+                  at. Every label must match.
+                maxProperties: 10
+                minProperties: 1
+                type: object
+            required:
+            - fragmentationThresholdPercent
+            - gpuResourceName
+            - nodeSelector
+            type: object
+          status:
+            description: status defines the observed state of GPUDefragPolicy
+            properties:
+              conditions:
+                description: conditions represent the current state of the GPUDefragPolicy
+                  resource.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              evictions:
+                description: evictions lists the pods that were evicted, or that would
+                  be evicted in dryRun mode.
+                items:
+                  description: EvictionRecord is the outcome for one pod in the last
+                    reconcile.
+                  properties:
+                    message:
+                      description: message explains the phase.
+                      type: string
+                    node:
+                      description: node is the node the pod was running on.
+                      type: string
+                    phase:
+                      description: phase is Planned (reported only), Evicted, or Blocked
+                        (a PodDisruptionBudget said no).
+                      enum:
+                      - Planned
+                      - Evicted
+                      - Blocked
+                      type: string
+                    pod:
+                      description: pod is "namespace/name".
+                      type: string
+                  required:
+                  - node
+                  - phase
+                  - pod
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - pod
+                x-kubernetes-list-type: map
+              fragmentPercent:
+                description: |-
+                  fragmentPercent is the percentage of all GPUs on the selected nodes that sit idle on
+                  fragmented nodes. 0 means every GPU is either busy or on a completely free node.
+                format: int32
+                type: integer
+              nodes:
+                description: nodes is the per-node GPU view of the last reconcile.
+                items:
+                  description: NodeFragmentStatus is the GPU view of one node.
+                  properties:
+                    draining:
+                      description: draining is true when the policy has cordoned this
+                        node in order to empty it.
+                      type: boolean
+                    fragmented:
+                      description: fragmented is true when the node has GPU pods but
+                        its usage is below the threshold.
+                      type: boolean
+                    gpuFree:
+                      description: gpuFree is gpuTotal minus gpuUsed.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    gpuTotal:
+                      description: gpuTotal is the number of GPUs advertised by the
+                        node.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    gpuUsed:
+                      description: gpuUsed is the number of GPUs requested by the
+                        GPU pods on the node.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    name:
+                      description: name is the node name.
+                      type: string
+                    usagePercent:
+                      description: usagePercent is gpuUsed divided by gpuTotal, as
+                        a percentage.
+                      format: int32
+                      type: integer
+                  required:
+                  - gpuFree
+                  - gpuTotal
+                  - gpuUsed
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              observedGeneration:
+                description: observedGeneration is the most recent generation seen
+                  by the controller.
+                format: int64
+                type: integer
+              projectedPercent:
+                description: projectedPercent is the fragmentPercent once the current
+                  plan has been carried out.
+                format: int32
+                type: integer
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

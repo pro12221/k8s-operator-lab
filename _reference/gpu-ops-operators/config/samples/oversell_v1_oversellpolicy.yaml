@@ -1,0 +1,15 @@
+apiVersion: oversell.example.com/v1
+kind: OversellPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: gpu-ops-operators
+    app.kubernetes.io/managed-by: kustomize
+  name: oversellpolicy-sample
+spec:
+  # 目标节点：带有 oversell=true 标签的节点。使用之前先给节点打标签：
+  #   kubectl label node <节点名> oversell=true
+  nodeSelector:
+    oversell: "true"
+  # 在节点现有可分配量的基础上，额外声明多少 CPU 和内存（百分比）。
+  cpuOvercommit: 100
+  memoryOvercommit: 50

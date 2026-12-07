@@ -1,0 +1,7 @@
+# 把上面的策略绑定到集群：没有绑定的策略不会生效。
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: demo-binding.example.com
+spec:
+  policyName: demo-policy.example.com

@@ -1,0 +1,21 @@
+apiVersion: defrag.example.com/v1
+kind: GPUDefragPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: gpu-ops-operators
+    app.kubernetes.io/managed-by: kustomize
+  name: gpudefragpolicy-sample
+spec:
+  # 目标节点：带有 gpu=true 标签的节点。
+  nodeSelector:
+    gpu: "true"
+  # 一个节点上有 GPU Pod，并且已使用的 GPU 低于这个百分比时，视为碎片化节点。
+  # 50 表示使用率不到一半。
+  fragmentationThresholdPercent: 50
+  # 只计算并报告计划，不执行 cordon 和驱逐。确认计划正确之后再改为 false。
+  dryRun: true
+  eviction:
+    # 驱逐的总开关。只有 dryRun 为 false 并且它为 true 时才会真正驱逐。
+    enabled: false
+    # 一次调谐中，每个节点最多驱逐的 Pod 数。
+    maxPerNode: 1

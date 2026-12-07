@@ -1,0 +1,8 @@
+apiVersion: "crd.example.com/v1"
+kind: Foo
+metadata:
+  name: crd-test
+  namespace: default
+spec:
+  deploymentName: nginx
+  replicas: 3

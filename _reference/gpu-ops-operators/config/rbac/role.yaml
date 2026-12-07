@@ -1,0 +1,88 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: manager-role
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - nodes
+  verbs:
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - nodes/status
+  verbs:
+  - get
+  - patch
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods/eviction
+  verbs:
+  - create
+- apiGroups:
+  - defrag.example.com
+  resources:
+  - gpudefragpolicies
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - defrag.example.com
+  resources:
+  - gpudefragpolicies/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - defrag.example.com
+  resources:
+  - gpudefragpolicies/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - oversell.example.com
+  resources:
+  - oversellpolicies
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - oversell.example.com
+  resources:
+  - oversellpolicies/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - oversell.example.com
+  resources:
+  - oversellpolicies/status
+  verbs:
+  - get
+  - patch
+  - update

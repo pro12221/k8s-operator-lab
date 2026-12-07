@@ -1,0 +1,4 @@
+## Append samples of your project ##
+resources:
+- oversell_v1_oversellpolicy.yaml
+# +kubebuilder:scaffold:manifestskustomizesamples
