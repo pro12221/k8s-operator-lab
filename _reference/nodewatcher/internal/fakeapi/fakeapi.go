@@ -3,6 +3,7 @@
 package fakeapi
 
 import (
+	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
@@ -58,18 +59,10 @@ func Node(name string, ready bool) *corev1.Node {
 	}
 }
 
-// ListerWatcher 返回可以交给 Reflector 或 Informer 的 cache.ListerWatcher。
-func (s *Server) ListerWatcher() cache.ListerWatcher { return listerWatcher{s} }
-
-type listerWatcher struct{ s *Server }
-
-func (l listerWatcher) List(options metav1.ListOptions) (runtime.Object, error) {
-	return l.s.List(options)
-}
-
-func (l listerWatcher) Watch(options metav1.ListOptions) (watch.Interface, error) {
-	return l.s.Watch(options)
-}
+// ListerWatcher 把服务器以 cache.ListerWatcher 的身份交给 Reflector 或 Informer。
+// cache.ListerWatcher 只要求两个方法：List 和 Watch。*Server 正好有这两个方法，签名也一致，
+// 所以 Go 自动认为它实现了这个接口，不需要另外声明。
+func (s *Server) ListerWatcher() cache.ListerWatcher { return s }
 
 // List 返回全量对象。list.metadata.resourceVersion 是"这份数据的版本"，客户端应从这个版本开始 Watch。
 func (s *Server) List(options metav1.ListOptions) (runtime.Object, error) {
@@ -92,7 +85,7 @@ func (s *Server) Watch(options metav1.ListOptions) (watch.Interface, error) {
 	s.watchCalls++
 	s.watchOpts = append(s.watchOpts, options)
 
-	w := newFakeWatcher()
+	w := newFakeWatcher(options.ResourceVersion)
 	s.watcher = w
 
 	// 流式 List（watch-list）：客户端带上 sendInitialEvents=true 时，服务端先推送全量的合成 Added 事件，
@@ -156,11 +149,14 @@ func (s *Server) DeleteNode(name string) {
 func (s *Server) ExpireWatch() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.notify(watch.Event{Type: watch.Error, Object: &metav1.Status{
+	if s.watcher == nil {
+		return
+	}
+	s.watcher.send(watch.Event{Type: watch.Error, Object: &metav1.Status{
 		Status:  metav1.StatusFailure,
 		Code:    http.StatusGone,
 		Reason:  metav1.StatusReasonExpired,
-		Message: "too old resource version: 3 (8)",
+		Message: fmt.Sprintf("too old resource version: %s (%d)", s.watcher.requestedRV, s.nextRV),
 	}})
 }
 
@@ -181,13 +177,14 @@ func (s *Server) Stats() (listCalls, watchCalls int, watchOpts []metav1.ListOpti
 
 // fakeWatcher 是一条 watch 连接：一个带缓冲的事件通道。
 type fakeWatcher struct {
-	mu     sync.Mutex
-	ch     chan watch.Event
-	closed bool
+	mu          sync.Mutex
+	ch          chan watch.Event
+	closed      bool
+	requestedRV string // 客户端建立这条连接时携带的 resourceVersion，只用于拼出错误信息
 }
 
-func newFakeWatcher() *fakeWatcher {
-	return &fakeWatcher{ch: make(chan watch.Event, 200)}
+func newFakeWatcher(requestedRV string) *fakeWatcher {
+	return &fakeWatcher{ch: make(chan watch.Event, 200), requestedRV: requestedRV}
 }
 
 func (w *fakeWatcher) ResultChan() <-chan watch.Event { return w.ch }

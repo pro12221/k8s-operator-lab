@@ -26,10 +26,11 @@ A hands-on Kubernetes Operator tutorial pinned to v1.36, with runnable reference
 
 ## 运行
 
-每个目录是一个独立的 Go 模块，进入目录后直接运行。下面五个演示不需要集群：
+每个目录是一个独立的 Go 模块，进入目录后直接运行。下面六个演示不需要集群（`fakeserver` 演示的是后面几个程序共用的假 API Server）：
 
 ```sh
 cd _reference/nodewatcher
+go run ./fakeserver
 go run ./reflector
 go run ./deltas
 go run ./indexer

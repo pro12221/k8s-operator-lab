@@ -27,7 +27,7 @@
 
 | 已验证（本机 kind v1.36.4） | 没有验证 |
 |---|---|
-| 第 1 章的全部程序：四种客户端、五个不需要集群的演示、最小 Node Controller、ingress-manager 的五种情况 | |
+| 第 1 章的全部程序：四种客户端、六个不需要集群的演示、最小 Node Controller、ingress-manager 的五种情况 | |
 | 第 2 章：Demo CRD 的校验、默认值、子资源、finalizer；code-generator v0.36.7 生成客户端并在集群上使用；空壳 Operator 在集群外运行和部署到集群内部；`MutatingAdmissionPolicy` 实际生效 | Webhook 的运行（需要安装 cert-manager） |
 | 两个 Operator：编译、`go vet`、单元测试、CRD 与 RBAC 生成、端到端（超卖、碎片率的计算、演练模式、驱逐、解除封锁、删除后的清理） | 启用 Workload Aware Scheduling 等默认关闭的特性门控 |
 | | 真实 GPU、DRA 驱动 |

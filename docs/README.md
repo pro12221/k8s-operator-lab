@@ -7,7 +7,7 @@
 | 文件 | 内容 | 对应教程分集 |
 |---|---|---|
 | [00-overview.md](00-overview.md) | 课程版本与 v1.36 的差异、本机环境、验证范围 | |
-| [01-client-go.md](01-client-go.md) | RESTClient、Reflector、DeltaFIFO、Indexer、SharedInformer、WorkQueue；七个可以直接运行的程序；课程项目 ingress-manager 的 v0.36 版本 | 02–11 |
+| [01-client-go.md](01-client-go.md) | RESTClient、Reflector、DeltaFIFO、Indexer、SharedInformer、WorkQueue；八个可以直接运行的程序；课程项目 ingress-manager 的 v0.36 版本 | 02–11 |
 | [02-kubebuilder.md](02-kubebuilder.md) | CRD、code-generator、controller-tools、api 与 apimachinery、kubebuilder 脚手架、controller-runtime（Manager、Controller、Cache、Client）、Webhook、Operator-SDK | 12–25 |
 | [03-oversell.md](03-oversell.md) | 项目一 Oversell Operator：CRD、Reconcile、RBAC、与 kubelet 冲突的避免办法、安全警告 | 16、19–21、23 |
 | [04-gpu-defrag.md](04-gpu-defrag.md) | 项目二 GPU Defragmenter：CRD、索引、碎片率与规划算法、Eviction API、没有 GPU 时的测试方法 | 07、20、21、23 |
@@ -21,7 +21,7 @@
 
 | 目录 | 内容 | 需要集群吗 |
 |---|---|---|
-| `nodewatcher\` | 第 1 章的全部程序，一个 Go 模块：`basics`（四种客户端）、`reflector`、`deltas`、`indexer`、`shared`、`workqueue`、根目录的 `main.go`（最小 Node Controller）、`ingressmanager`（课程项目） | 前七个程序中只有 `basics` 和根目录的 `main.go` 需要 |
+| `nodewatcher\` | 第 1 章的全部程序，一个 Go 模块：`fakeserver`（演示用的假服务器）、`basics`（四种客户端）、`reflector`、`deltas`、`indexer`、`shared`、`workqueue`、根目录的 `main.go`（最小 Node Controller）、`ingressmanager`（课程项目） | 前八个程序中只有 `basics` 和根目录的 `main.go` 需要 |
 | `shell-operator\` | 第 2 章的空壳 Operator（kubebuilder v4.15.0 生成的工程，带一个最简单的 Reconcile） | 集群外运行需要；可以部署进集群 |
 | `crd-demo\` | 第 12 集的 Demo CRD、自定义资源，以及 `MutatingAdmissionPolicy` 的示例 | 需要 |
 | `code-generator-demo\` | 第 13 集的 Foo 资源和用 code-generator v0.36.7 生成的客户端 | 需要 |

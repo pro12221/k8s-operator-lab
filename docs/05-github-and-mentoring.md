@@ -215,7 +215,7 @@ git push -u origin main
 
 | 步骤 | 做什么 | 需要集群吗 | 参考答案 | 对应章节 |
 |---|---|---|---|---|
-| 1a | 运行并改动五个演示程序 | 不需要 | `_reference\nodewatcher` 下的 `reflector`、`deltas`、`indexer`、`shared`、`workqueue` | 1.3 到 1.7 |
+| 1a | 运行演示程序，并做五个小改动 | 不需要 | `_reference\nodewatcher` 下的 `fakeserver`（假的服务器本身）、`reflector`、`deltas`、`indexer`、`shared`、`workqueue` | 1.3 到 1.7 |
 | 1b | 创建 kind 集群，自己写出最小 Node Watcher | 需要 | `_reference\nodewatcher\main.go` | 1.2、1.8 |
 | 2 | Kubebuilder 空壳 Operator | 需要 | `_reference\shell-operator` | 2.5、2.6 |
 | 3 | Oversell 的 CRD 和幂等 Patch | 需要 | `_reference\gpu-ops-operators\api\oversell`、`internal\controller\oversell` | 第 3 章 |
@@ -227,12 +227,13 @@ git push -u origin main
 
 ### 第 1 步 a：运行五个演示程序（不需要集群）
 
-这一步的目标是亲眼看到 1.3 到 1.7 节讲的五个机制：Reflector 如何取得全量数据，队列如何存放事件，索引为什么快，多个处理器如何共用一个缓存，WorkQueue 如何退避和限速。
+这一步分两部分。先运行 `fakeserver`，看清楚演示用的假服务器是怎么工作的（讲解在 1.3 节代码部分的开头）。再运行其余五个程序，亲眼看到 1.3 到 1.7 节讲的五个机制：Reflector 如何取得全量数据，队列如何存放事件，索引为什么快，多个处理器如何共用一个缓存，WorkQueue 如何退避和限速。
 
 **1. 依次运行**
 
 ```powershell
 cd D:\k8s-operator-lab\_reference\nodewatcher
+go run ./fakeserver           # 假的服务器本身，后面的演示都靠它
 go run ./reflector
 go run ./reflector -watchlist
 go run ./deltas
@@ -243,7 +244,7 @@ go run ./workqueue
 
 第一次运行需要编译，之后每次几秒钟。`reflector` 运行 7 秒左右，`deltas` 和 `shared` 2 秒左右，其余不到 2 秒，都会自己结束。
 
-**如何判断成功**：六个命令都正常结束，输出与文档中对应小节的「实际输出」一致，编号 ①、②、③ 也一样。只有一处例外：`indexer` 第 ④ 部分是计时结果，每次运行的数值都不同，全量遍历所用的时间是索引查询的十几倍到三十几倍，都算正常。
+**如何判断成功**：七个命令都正常结束，输出与文档中对应小节的「实际输出」一致，编号 ①、②、③ 也一样。只有一处例外：`indexer` 第 ④ 部分是计时结果，每次运行的数值都不同，全量遍历所用的时间是索引查询的十几倍到三十几倍，都算正常。
 
 **2. 做五个小改动**
 

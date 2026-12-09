@@ -437,7 +437,7 @@ options := metav1.ListOptions{
 
 ### 代码
 
-下面的程序用一个内存中的假 API Server 驱动 Reflector，这样可以精确控制什么时候发生什么事件。假 API Server 在 `internal/fakeapi/fakeapi.go` 里，它实现了 `List` 和 `Watch` 两个方法，并记录每次请求的参数。
+下面的程序用一个内存中的假 API Server 驱动 Reflector，这样可以精确控制什么时候发生什么事件。假 API Server 在 `internal/fakeapi/fakeapi.go` 里，它实现了 `List` 和 `Watch` 两个方法，并记录每次请求的参数。先读代码后面的逐段讲解，再往下看。
 
 ```go
 // Package fakeapi 用内存里的一个 map 模拟 API Server 的 List 和 Watch。
@@ -445,6 +445,7 @@ options := metav1.ListOptions{
 package fakeapi
 
 import (
+	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
@@ -500,18 +501,10 @@ func Node(name string, ready bool) *corev1.Node {
 	}
 }
 
-// ListerWatcher 返回可以交给 Reflector 或 Informer 的 cache.ListerWatcher。
-func (s *Server) ListerWatcher() cache.ListerWatcher { return listerWatcher{s} }
-
-type listerWatcher struct{ s *Server }
-
-func (l listerWatcher) List(options metav1.ListOptions) (runtime.Object, error) {
-	return l.s.List(options)
-}
-
-func (l listerWatcher) Watch(options metav1.ListOptions) (watch.Interface, error) {
-	return l.s.Watch(options)
-}
+// ListerWatcher 把服务器以 cache.ListerWatcher 的身份交给 Reflector 或 Informer。
+// cache.ListerWatcher 只要求两个方法：List 和 Watch。*Server 正好有这两个方法，签名也一致，
+// 所以 Go 自动认为它实现了这个接口，不需要另外声明。
+func (s *Server) ListerWatcher() cache.ListerWatcher { return s }
 
 // List 返回全量对象。list.metadata.resourceVersion 是"这份数据的版本"，客户端应从这个版本开始 Watch。
 func (s *Server) List(options metav1.ListOptions) (runtime.Object, error) {
@@ -534,7 +527,7 @@ func (s *Server) Watch(options metav1.ListOptions) (watch.Interface, error) {
 	s.watchCalls++
 	s.watchOpts = append(s.watchOpts, options)
 
-	w := newFakeWatcher()
+	w := newFakeWatcher(options.ResourceVersion)
 	s.watcher = w
 
 	// 流式 List（watch-list）：客户端带上 sendInitialEvents=true 时，服务端先推送全量的合成 Added 事件，
@@ -598,11 +591,14 @@ func (s *Server) DeleteNode(name string) {
 func (s *Server) ExpireWatch() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.notify(watch.Event{Type: watch.Error, Object: &metav1.Status{
+	if s.watcher == nil {
+		return
+	}
+	s.watcher.send(watch.Event{Type: watch.Error, Object: &metav1.Status{
 		Status:  metav1.StatusFailure,
 		Code:    http.StatusGone,
 		Reason:  metav1.StatusReasonExpired,
-		Message: "too old resource version: 3 (8)",
+		Message: fmt.Sprintf("too old resource version: %s (%d)", s.watcher.requestedRV, s.nextRV),
 	}})
 }
 
@@ -623,13 +619,14 @@ func (s *Server) Stats() (listCalls, watchCalls int, watchOpts []metav1.ListOpti
 
 // fakeWatcher 是一条 watch 连接：一个带缓冲的事件通道。
 type fakeWatcher struct {
-	mu     sync.Mutex
-	ch     chan watch.Event
-	closed bool
+	mu          sync.Mutex
+	ch          chan watch.Event
+	closed      bool
+	requestedRV string // 客户端建立这条连接时携带的 resourceVersion，只用于拼出错误信息
 }
 
-func newFakeWatcher() *fakeWatcher {
-	return &fakeWatcher{ch: make(chan watch.Event, 200)}
+func newFakeWatcher(requestedRV string) *fakeWatcher {
+	return &fakeWatcher{ch: make(chan watch.Event, 200), requestedRV: requestedRV}
 }
 
 func (w *fakeWatcher) ResultChan() <-chan watch.Event { return w.ch }
@@ -651,6 +648,537 @@ func (w *fakeWatcher) send(event watch.Event) {
 	}
 }
 ```
+
+**先读懂 `fakeapi.go`
+
+`fakeapi` 是一个**假装自己是 API Server 的普通 Go 结构体**。它用一个 map 记住「集群里现在有哪些节点」，对外提供 `List` 和 `Watch` 两个方法给 Reflector 调用；演示程序再通过 `Modify`、`AddNode`、`DeleteNode` 模拟「集群里发生了变化」。
+
+**为什么需要它。** Reflector 只会做一件事：向一个有 `List` 和 `Watch` 方法的东西要数据。用真实的 API Server 来观察 Reflector 有三个不方便的地方：
+
+- 必须先有一个集群。
+- 事件无法控制。kubelet 每隔几秒就更新一次 Node 的 status，每次运行的输出都不一样。
+- 制造不出「resourceVersion 过期（410 Gone）」这种少见的情况。
+
+自己写一个假的服务器，这三个问题都没有。
+
+**先认识三个真实的类型。** `fakeapi` 模仿的就是它们：
+
+| 类型 | 定义的位置 | 作用 |
+|---|---|---|
+| `cache.ListerWatcher` | `client-go/tools/cache/listwatch.go` | Reflector 的第一个参数。只要求两个方法：`List(options) (runtime.Object, error)` 和 `Watch(options) (watch.Interface, error)` |
+| `watch.Interface`、`watch.Event` | `apimachinery/pkg/watch/watch.go` | `Watch` 的返回值。`ResultChan()` 返回一个 channel，事件从里面读出来。每个事件是 `Event{Type, Object}`，`Type` 是 `ADDED`、`MODIFIED`、`DELETED`、`BOOKMARK`、`ERROR` 之一 |
+| `metav1.ListOptions` | `apimachinery/pkg/apis/meta/v1/types.go` | 客户端在 List 和 Watch 请求里附带的参数，例如 `resourceVersion`、`sendInitialEvents` |
+
+Go 的接口是隐式实现的：一个类型只要有接口要求的全部方法（名字、参数、返回值都一致），它就算实现了这个接口，不需要写 `implements`。`*fakeapi.Server` 正好有 `List` 和 `Watch` 两个方法，所以 `ListerWatcher()` 直接把 `s` 自身当作 `cache.ListerWatcher` 交出去：
+
+```go
+func (s *Server) ListerWatcher() cache.ListerWatcher { return s }
+```
+
+Reflector 拿到之后只通过接口调用这两个方法。它不知道、也不关心对面是真实的 API Server 还是这个假的服务器。
+
+**数据结构**
+
+```
+              ┌──────────────────────────────────────────────┐
+              │ fakeapi.Server                               │
+              │   objects   map[string]*corev1.Node          │
+              │              "node-a" -> Node (rv=1)         │
+              │              "node-b" -> Node (rv=2)         │
+              │   nextRV    3                                │
+              │   watcher   *fakeWatcher                     │
+              │              ch: chan watch.Event (buf 200)  │
+              │   listCalls, watchCalls, watchOpts           │
+              └──────────────────────────────────────────────┘
+        ▲ List()、Watch()             │ Modify()、AddNode()、DeleteNode()、ExpireWatch()
+        │                             ▼
+   Reflector                    演示程序的 main
+```
+
+| 图中的部分 | 含义 |
+|---|---|
+| `objects` | 集群里现在有什么。key 是节点名 |
+| `nextRV` | 下一个可分配的版本号。每修改一次加 1 |
+| `watcher` | 当前这条 watch 连接。它里面的 `ch` 是事件流出的通道 |
+| `listCalls`、`watchCalls`、`watchOpts` | 客户端发来的请求的记录，演示程序最后打印的统计来自这里 |
+| `Reflector` | 客户端。它运行在自己的 goroutine 里，调用 `List()` 和 `Watch()` |
+| `main` | 演示程序的主 goroutine。它调用 `Modify()` 等方法，扮演「集群里发生的变化」 |
+
+**逐段说明**
+
+1. **`Server` 结构体。** 字段分三类：集群的数据（`objects`、`nextRV`）、当前的连接（`watcher`）、请求的记录（`listCalls`、`watchCalls`、`watchOpts`）。`mu sync.Mutex` 用来保护其余所有字段。Reflector 在自己的 goroutine 里调用 `List` 和 `Watch`，演示程序的 main 同时在调用 `Modify`。Go 不允许两个 goroutine 同时读写同一个 map，违反时程序会以 `fatal error: concurrent map read and map write` 退出。所以每个方法的第一行是 `s.mu.Lock()`，`defer s.mu.Unlock()` 保证方法返回时解锁。
+
+2. **`NewServer` 和 `Node`：创建集群。** `Node(name, ready)` 只是为了少写代码，它构造一个有 4 核 CPU、16Gi 内存和一个 NodeReady 条件的节点对象。`NewServer` 给每个节点分配 resourceVersion（1、2、3……），然后保存一份 `DeepCopy()`。`DeepCopy()` 会复制整个对象，之后双方各改各的，互不影响。真实的 API Server 在网络的另一端，客户端永远拿不到服务器内部对象的指针，保存副本就是在模仿这一点。
+
+   这一步结束时，注册了几个节点，最新的版本号就是几，`nextRV` 是节点数加 1。但版本号不是节点数，它是「变化的流水号」：`NewServer` 之后，每次 `Modify` 和 `AddNode` 都取一个新的号，`nextRV` 加 1；`DeleteNode` 不取号。以 `reflector` 演示为例：
+
+   | 操作 | 分配出去的版本号 | 之后的 `nextRV` | map 里的节点数 |
+   |---|---|---|---|
+   | `NewServer(node-a, node-b, node-c)` | a=1，b=2，c=3 | 4 | 3 |
+   | `Modify("node-a", ...)` 三次 | 4，5，6 | 7 | 3 |
+   | `AddNode(node-d)` | 7 | 8 | 4 |
+   | `DeleteNode("node-b")` | 不分配 | 8 | 3 |
+
+   版本号只增不减，节点数会增会减，两者只在 `NewServer` 结束的那一刻相等。版本号按「变化」分配而不是按「对象」分配，是为了让所有事件排成一条全局的线，客户端才能说「把 7 之后的变化发给我」。
+
+3. **`List`：返回全量数据。** 返回的是一个 `*corev1.NodeList`：`Items` 是节点列表，`ListMeta.ResourceVersion` 是「这份数据的版本」，客户端从这个版本开始 Watch。返回值的类型写成 `runtime.Object` 是为了满足接口，调用方拿到之后要自己转换回 `*corev1.NodeList`。
+
+   构造列表的那一行值得拆开看：
+
+   ```go
+   list := &corev1.NodeList{ListMeta: metav1.ListMeta{ResourceVersion: strconv.Itoa(s.nextRV - 1)}}
+   ```
+
+   | 部分 | 含义 |
+   |---|---|
+   | `corev1.NodeList{...}` | Kubernetes 里「Node 列表」这个类型，有 `TypeMeta`、`ListMeta`、`Items` 三个字段。`ListMeta` 是嵌在里面的结构体，JSON 名字是 `metadata` |
+   | `&` | 取地址。函数的返回类型是 `runtime.Object` 接口，它要求的 `DeepCopyObject` 方法定义在 `*NodeList` 上，只有指针满足这个接口 |
+   | `ListMeta: metav1.ListMeta{ResourceVersion: ...}` | 给嵌套的 `ListMeta` 赋值，只填 `ResourceVersion` 一个字段 |
+   | `strconv.Itoa(...)` | `ResourceVersion` 是字符串，`nextRV` 是 int，要转换 |
+
+   真实的 API Server 返回的列表是这样的（示意）：
+
+   ```json
+   {
+     "kind": "NodeList",
+     "apiVersion": "v1",
+     "metadata": { "resourceVersion": "871" },
+     "items": [
+       { "metadata": { "name": "node-a", "resourceVersion": "400" } },
+       { "metadata": { "name": "node-b", "resourceVersion": "871" } }
+     ]
+   }
+   ```
+
+   外层的 `metadata.resourceVersion` 表示「这份列表里的数据最新到哪个版本」。Reflector 收到之后，在 `reflector.go` 的 `list` 函数里取出它（`listMetaInterface.GetResourceVersion()`），记为 `lastSyncResourceVersion`，然后带着它发起 Watch，意思是「把这个版本之后的变化发给我」。所以这个值必须等于列表里最新数据的版本号：
+
+   | 写成 | 结果 |
+   |---|---|
+   | 比最新数据的版本号大 | 中间的变化被跳过。版本号还没有分配出去时，真实的服务器会报错，Reflector 为此专门有 `isTooLargeResourceVersionError` 的处理 |
+   | 比最新数据的版本号小 | 已经见过的变化会再推送一遍。不丢数据，只是多做无用功 |
+   | 正好等于最新数据的版本号 | 正确 |
+
+   `fakeapi` 里每修改一次就分配一个版本号，`nextRV` 加 1。以 `fakeserver` 程序为例：
+
+   | 时刻 | 发生的事 | `nextRV` | 最新数据的版本号 |
+   |---|---|---|---|
+   | `NewServer` | node-a 得到 1，node-b 得到 2 | 3 | 2 |
+   | `Modify("node-a", ...)` | node-a 得到 3 | 4 | 3 |
+   | `AddNode(node-c)` | node-c 得到 4 | 5 | 4 |
+
+   `nextRV` 是下一个要分配的版本号，还没有被任何对象使用，所以最新数据的版本号是 `nextRV - 1`。
+
+   `List` 的最后一行是把 `Items` 按节点名排序：
+
+   ```go
+   sort.Slice(list.Items, func(i, j int) bool { return list.Items[i].Name < list.Items[j].Name })
+   ```
+
+   `objects` 是 map，Go 不保证遍历 map 得到的顺序，这次和上次可能相同，也可能不同。把 `fakeapi.go` 里的这一行去掉之后连续运行 `fakeserver` 6 次，有 1 次输出的两个节点顺序与另外 5 次不同。排序之后输出才是固定的。三个部分的含义：
+
+   | 部分 | 含义 |
+   |---|---|
+   | `sort.Slice(切片, 比较函数)` | 标准库函数，就地把切片排好序。它自己不知道「谁在前、谁在后」，所以要靠第二个参数来判断 |
+   | `func(i, j int) bool { ... }` | 匿名函数：没有名字，直接写在传参的位置上。`i`、`j` 是切片里两个元素的下标 |
+   | `list.Items[i].Name < list.Items[j].Name` | 比较规则：第 i 个节点的名字按字典顺序排在第 j 个前面时返回 true。字符串的 `<` 就是字典顺序，所以 `node-a` 排在 `node-b` 前面 |
+
+   `Watch` 里的 `sort.Strings(names)` 是同一件事的简化写法，专门用于字符串切片。
+
+4. **`Watch`：建立一条事件流。** 它创建一个 `fakeWatcher`（里面是一个 channel），记在 `s.watcher` 上，之后的修改都往这个 channel 里发。请求分两种：
+
+   | 客户端的请求 | 服务器的做法 |
+   |---|---|
+   | 先 List，再带 `resourceVersion` 来 Watch（课程的写法） | 只建立连接，之后有修改才发事件 |
+   | 带 `sendInitialEvents=true`（v1.36 的默认写法，watch-list） | 先把现有对象逐个作为 `ADDED` 事件发出，再发一个 `BOOKMARK`，它的注解 `k8s.io/initial-events-end: "true"` 表示「初始数据发完了」 |
+
+   `SendInitialEvents` 是 `*bool`，所以要先判断它不是 nil，再取值：`options.SendInitialEvents != nil && *options.SendInitialEvents`。
+
+5. **`Modify`、`AddNode`、`DeleteNode`：模拟集群里的变化。** 每个都做三件事：更新 `objects`，分配新的 resourceVersion，调用 `notify` 把事件发给当前的 watch 连接。`Modify` 的第二个参数 `mutate func(*corev1.Node)` 是一个函数：「怎么改」由调用方决定，「改完之后更新版本号并通知客户端」由服务器负责。`DeleteNode` 发出的 `DELETED` 事件带的是节点被删除之前的最后状态。
+
+   一次修改在两个 goroutine 之间的传递过程：
+
+   ```
+   main goroutine                              Reflector 所在的 goroutine
+       │                                           │
+       │ api.Modify("node-a", ...)                 │ 从 watcher.ResultChan() 读事件（没有事件时等待）
+       │   Lock(mu)                                │
+       │   修改 objects，rv 变成 3                   │
+       │   w.ch <- event  ─────────────────────────▶ 收到 MODIFIED rv=3
+       │   Unlock(mu)                              │ 把事件写进队列
+   ```
+
+   **为什么之后的变化能推送过来。** 关键在于服务器和客户端拿到的是同一个对象，分三步看。
+
+   第一步，`Watch` 里的 `w` 是指针。`s.watcher = w` 和 `return w` 传的是同一个地址，没有复制。所以服务器手里的 `s.watcher` 和客户端手里的 `watcher` 是同一个 `fakeWatcher`，里面的 `ch` 也是同一个 channel。
+
+   第二步，客户端执行 `event := <-watcher.ResultChan()`。channel 里没有事件时，这个 goroutine 停在这里等待，不占用 CPU。
+
+   第三步，之后 `Modify`、`AddNode`、`DeleteNode` 都会走下面这条调用链。最后一行往第一步的那个 channel 里放入一个事件，第二步里等待的读取立刻拿到它，客户端的 goroutine 被唤醒：
+
+   ```
+   Modify ──▶ s.notify(event) ──▶ s.watcher.send(event) ──▶ w.ch <- event
+   ```
+
+   ```go
+   func (s *Server) notify(event watch.Event) {
+   	if s.watcher != nil {
+   		s.watcher.send(event)
+   	}
+   }
+   ```
+
+   所以「推送」不是服务器去找客户端，而是服务器往 channel 里写，客户端一直在 channel 的另一头等着读。`Watch` 函数本身立刻返回，既不循环也不等待；连接能一直保持，是因为这个 channel 一直存在。`ch` 有 200 个位置的缓冲，客户端暂时没在读时，事件先放在缓冲里，等它来读。这也是 `fakeserver` 可以先连续修改三次、再一次性读出三个事件的原因。
+
+   把这个机制单独拿出来，不依赖 `fakeapi`，用一个程序就能验证。把它保存成任意一个目录里的 `main.go`，在这个目录执行 `go run .`：
+
+   ```go
+   // 用 30 行程序验证「后面的变更为什么会推送」：服务器和客户端拿的是同一个 watcher，
+// 服务器往它里面的 channel 写，客户端在另一头循环读。
+//
+// 保存成任意一个目录里的 main.go，在这个目录执行：go run .
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+// fakeWatcher 的简化版：只有一个 channel。
+type fakeWatcher struct {
+	ch chan string
+}
+
+func (w *fakeWatcher) send(event string) { w.ch <- event }
+
+// ResultChan 与 fakeapi 里的一样，把 channel 交给客户端读取。
+func (w *fakeWatcher) ResultChan() <-chan string { return w.ch }
+
+func main() {
+	started := time.Now()
+
+	// ① Watch 所做的事：创建 watcher。服务器和客户端拿到的是同一个指针，没有复制。
+	w := &fakeWatcher{ch: make(chan string, 200)}
+	watcherOnServer := w // 相当于 s.watcher = w
+	watcherOnClient := w // 相当于 return w
+
+	done := make(chan struct{})
+	go func() {
+		// ② 客户端，相当于 Reflector 所在的 goroutine：循环读事件。没有事件时停在 <- 上等待。
+		defer close(done)
+		for event := range watcherOnClient.ResultChan() {
+			fmt.Printf("客户端收到：%s（启动后 %v）\n", event, time.Since(started).Round(100*time.Millisecond))
+		}
+	}()
+
+	// ③ 过一会儿，集群里发生了变化：相当于 main 调用 api.Modify。
+	time.Sleep(500 * time.Millisecond)
+	watcherOnServer.send("MODIFIED node-a")
+
+	// ④ 又过一会儿，又有一次变化：相当于 main 调用 api.AddNode。
+	time.Sleep(500 * time.Millisecond)
+	watcherOnServer.send("ADDED node-c")
+
+	// ⑤ 相当于 Stop()：关闭 channel，客户端的 for 循环随之结束。
+	close(watcherOnClient.ch)
+	<-done // 等客户端退出，再结束程序
+}
+   ```
+
+   实际输出：
+
+   ```
+   客户端收到：MODIFIED node-a（启动后 500ms）
+客户端收到：ADDED node-c（启动后 1s）
+   ```
+
+   两行分别在启动后 0.5 秒和 1 秒出现。在这之前，客户端的 goroutine 一直停在 `<-` 上等待。
+
+6. **`ExpireWatch`：模拟 410 Gone。** 它发出一个 `ERROR` 事件，`Object` 是 `*metav1.Status`（`code=410`，`reason=Expired`）。Reflector 在 `reflector.go` 的 `isExpiredError` 函数里用 `apierrors.IsResourceExpired(err) || apierrors.IsGone(err)` 识别这种错误。识别出来之后，它结束这条 watch，从 `ListAndWatchWithContext` 的开头重新 List，并在 List 的请求里带上自己最后记录的 resourceVersion，要求服务器返回至少这么新的数据；如果这次 List 也报过期，才清空版本号，做一次完全的全量同步。真实的服务器在 etcd 里的历史事件被压缩之后，也是这样回应客户端的。
+
+7. **`fakeWatcher`：一条 watch 连接。** 它实现 `watch.Interface` 的两个方法：`ResultChan()` 返回事件通道，`Stop()` 关闭它。`ch` 有 200 个位置的缓冲，缓冲没有满的时候 `w.ch <- event` 不会阻塞。`closed` 配合 `w.mu` 保证 channel 只被关闭一次，并且关闭之后不再往里写，因为向已经关闭的 channel 写数据会让程序 panic。
+
+   **为什么 channel 要有缓冲。** channel 分两种：
+
+   | | 有缓冲：`make(chan watch.Event, 200)` | 没有缓冲：`make(chan watch.Event)` |
+   |---|---|---|
+   | 写入 `w.ch <- event` | 有空位就直接放进去，这一行立刻执行完 | 停在这一行，直到另一个 goroutine 此刻正在读取，两边交接完才算写完 |
+   | 什么时候会等 | 200 个位置都占满时 | 读取的一方没有准备好时 |
+
+   `send` 是在 `Server` 的方法内部被调用的。方法一进来就执行 `s.mu.Lock()`，要等方法返回时才执行 `defer s.mu.Unlock()`。所以向 channel 写入的时候，锁还在手里。有缓冲时写入瞬间完成，这不成问题；没有缓冲时写入可能一直等，锁就一直不释放。
+
+   **实验一：先修改、后读取。** 把 `fakeapi.go` 里的 `make(chan watch.Event, 200)` 改成 `make(chan watch.Event)`，运行 `go run ./fakeserver`，输出 ① 之后就崩溃（调用栈只保留关键几行，下同）：
+
+   ```
+   ① List 返回 2 个节点，列表的 resourceVersion = 2：node-a(rv=1) node-b(rv=2)
+   fatal error: all goroutines are asleep - deadlock!
+   goroutine 1 [chan send]:
+   nodewatcher/internal/fakeapi.(*fakeWatcher).send(...)
+   nodewatcher/internal/fakeapi.(*Server).notify(...)
+   nodewatcher/internal/fakeapi.(*Server).Modify(...)
+   main.main()
+   	fakeserver/main.go:46
+   ```
+
+   `goroutine 1 [chan send]` 说明程序里唯一的 goroutine 卡在「向 channel 写入」上，调用链是 `main` → `Modify` → `notify` → `send`。第 46 行是第一次 `api.Modify`。`fakeserver` 要等三次修改都做完才开始读事件，而没有缓冲时，第一次 `Modify` 完不成。
+
+   `all goroutines are asleep - deadlock` 是 Go 运行时的判断：程序里已经没有任何能继续执行的 goroutine，再等下去也不会有结果，于是直接报错退出。如果程序里还有别的 goroutine 在运行，Go 不会报这个错，表现出来就是这一条路径永远没有响应。
+
+   **实验二：watch-list 模式。** 读取事件要先拿到 watcher，而 watcher 要等 `Watch` 返回才有：
+
+   ```
+   调用 Watch 的 goroutine
+       │ Watch(sendInitialEvents=true)
+       │     Lock(mu)
+       │     w := newFakeWatcher(...)
+       │     w.send(ADDED node-a)     卡住：此刻没有 goroutine 在读
+       │     w.send(ADDED node-b)     到不了
+       │     w.send(BOOKMARK)         到不了
+       │     return w                 到不了，所以客户端拿不到 watcher
+   ```
+
+   要让这三次写入完成，`Watch` 必须先返回；要让 `Watch` 返回，这三次写入必须先完成。两边互相等，`Watch` 永远卡在那里。`Unlock` 要等 `Watch` 返回才执行，所以锁一直被占着，之后任何 goroutine 调用 `List`、`Modify`、`Stats`，第一行 `s.mu.Lock()` 就得跟着等。
+
+   把下面的程序保存成 `nodewatcher` 模块里的 `watchlistdeadlock\main.go`（这时 `fakeapi.go` 仍然是没有缓冲的版本），运行 `go run ./watchlistdeadlock`：
+
+   ```go
+   // 实验二：一个 goroutine 调用 Watch（watch-list 模式，相当于 Reflector 所在的 goroutine），
+// main 在 300 毫秒后调用 Stats()。channel 没有缓冲时，两个 goroutine 都会卡住。
+//
+// 运行：go run ./watchlistdeadlock（需要先把 fakeapi.go 里的 channel 改成没有缓冲）
+package main
+
+import (
+	"fmt"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"nodewatcher/internal/fakeapi"
+)
+
+func main() {
+	api := fakeapi.NewServer(fakeapi.Node("node-a", true), fakeapi.Node("node-b", true))
+
+	go func() {
+		sendInitial := true
+		fmt.Println("客户端 goroutine：调用 Watch(sendInitialEvents=true)")
+		_, err := api.ListerWatcher().Watch(metav1.ListOptions{SendInitialEvents: &sendInitial})
+		fmt.Println("客户端 goroutine：Watch 返回了，err =", err) // 永远打印不出来
+	}()
+
+	time.Sleep(300 * time.Millisecond)
+	fmt.Println("main：调用 api.Stats()")
+	lists, _, _ := api.Stats()
+	fmt.Println("main：Stats 返回，List 被调用过", lists, "次") // 永远打印不出来
+}
+   ```
+
+   实际输出：
+
+   ```
+   客户端 goroutine：调用 Watch(sendInitialEvents=true)
+main：调用 api.Stats()
+fatal error: all goroutines are asleep - deadlock!
+goroutine 1 [sync.Mutex.Lock]:
+nodewatcher/internal/fakeapi.(*Server).Stats(...)
+main.main()
+	watchlistdeadlock/main.go:28
+goroutine 21 [chan send]:
+nodewatcher/internal/fakeapi.(*fakeWatcher).send(...)
+nodewatcher/internal/fakeapi.(*Server).Watch(...)
+main.main.func1()
+	watchlistdeadlock/main.go:22
+   ```
+
+   两个 goroutine 各卡在一处。编号 21 的那个卡在 `Watch` 里的 `send`，它持有锁；编号 1 的那个是 main，卡在 `Stats` 的第一行等锁。两行「返回了」的输出永远没有出现。goroutine 的编号每次运行可能不同，main 始终是 1。同样是没有缓冲的版本，`go run ./reflector -watchlist` 也以死锁结束：main 卡在 `fifo.Pop` 上等事件，Reflector 所在的 goroutine 卡在 `Watch` 里的 `send` 上。
+
+   **对照：经典的「先 List 再 Watch」路径不受影响。** 普通的 `Watch` 不发送任何事件，直接返回；之后 `Modify` 发事件时，Reflector 所在的 goroutine 已经停在 `<-` 上等着读了，两边正好交接。所以去掉缓冲之后，`go run ./reflector` 的输出和原来一样。
+
+   实验之后把缓冲改回去。缓冲的作用是让 `send` 不必等读取的一方；它满了同样会卡，只是 200 个位置足够这些演示使用。
+
+8. **`Stats`：给演示程序核对。** 演示程序最后打印「List 被调用几次、Watch 被调用几次、每次带了什么参数」，数据就来自这里。
+
+**这段代码里出现的 Go 写法。** 读上面的代码时可以对照这张表：
+
+| 写法 | 含义 | 出现在 |
+|---|---|---|
+| `nodes ...*corev1.Node` | 可变参数。调用时可以传任意个节点，函数内部把它当作切片使用 | `NewServer` |
+| `map[string]*corev1.Node{}` | 创建并初始化一个 map。map 必须先初始化才能写入 | `NewServer`、`List` |
+| `for _, n := range nodes` | 依次取出切片里的每个元素，`_` 表示不需要下标 | `NewServer` |
+| `s.mu.Lock()`、`defer s.mu.Unlock()` | 加锁，并把解锁推迟到所在函数返回的那一刻。另一个 goroutine 持有这把锁时，`Lock` 会等待 | 所有方法 |
+| `n.DeepCopy()` | 深拷贝：复制整个对象，包括它内部的 map 和切片，之后两边互不影响 | `NewServer`、`List`、`Modify` |
+| `sort.Slice(切片, 函数)`、`sort.Strings(切片)` | 排序，规则由传入的函数决定 | `List`、`Watch` |
+| `mutate func(*corev1.Node)` | 参数的类型是「函数」：它接收一个 `*corev1.Node`，没有返回值 | `Modify` |
+| `options.SendInitialEvents != nil && *options.SendInitialEvents` | `SendInitialEvents` 是指针。先判断它不是 nil，再用 `*` 取出它指向的值 | `Watch` |
+| `make(chan watch.Event, 200)` | 创建一个 channel，带 200 个位置的缓冲 | `newFakeWatcher` |
+| `w.ch <- event` | 向 channel 写入一个事件。只有缓冲满了才等待 | `send` |
+| `<-events` | 从 channel 读出一个事件。没有事件时等待 | `fakeserver`、Reflector |
+| `<-chan watch.Event` | 只读 channel：只能从里面读，不能往里写 | `ResultChan` |
+| `close(w.ch)` | 关闭 channel。关闭之后不能再写入；缓冲区里剩下的事件被读走之后，读取立刻返回，不再等待 | `Stop` |
+
+**它比真实的 API Server 简单在哪里**
+
+| | 真实的 API Server | fakeapi |
+|---|---|---|
+| watch 连接 | 很多客户端可以同时 watch | 只保留最新的一条。新的 Watch 建立之后，旧的连接不再收到事件 |
+| `ListOptions` | 按 `resourceVersion` 决定从哪个历史事件开始推送 | 只记录，不处理。Watch 推送的是「从现在起」的事件，`sendInitialEvents=true` 时先推送全量 |
+| 传输 | 网络上传的是 JSON 或 protobuf 字节流，客户端解码之后得到对象 | 直接传递 Go 对象的 `DeepCopy()` 副本 |
+| 历史 | 保存一段历史事件，客户端可以从中间的版本继续 | 不保存历史，版本号只用来标记每一次修改 |
+
+**只运行假服务器本身。** 下面的程序不涉及 Reflector 和 Informer，只调用 `fakeapi`，把上面各部分逐个走一遍。事件通道有缓冲，所以程序里不需要再启动 goroutine：先让服务器产生事件，之后再从通道里读出来。
+
+```go
+// fakeserver：单独演示 internal/fakeapi 这个"假的 API Server"，不涉及 Reflector 和 Informer。
+// 第 1 章后面的演示都靠它来驱动，所以先把它看明白。
+//
+// 运行：go run ./fakeserver
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/watch"
+
+	"nodewatcher/internal/fakeapi"
+)
+
+func main() {
+	// ---------- 第 1 部分：List ----------
+	// NewServer 相当于"创建一个集群"，里面一开始就有两个节点，resourceVersion 依次是 1 和 2。
+	api := fakeapi.NewServer(fakeapi.Node("node-a", true), fakeapi.Node("node-b", true))
+
+	// List 的返回值声明为 runtime.Object（一个接口），拿到之后要转回具体的类型 *corev1.NodeList。
+	obj, err := api.ListerWatcher().List(metav1.ListOptions{})
+	if err != nil {
+		panic(err)
+	}
+	nodeList := obj.(*corev1.NodeList)
+	names := make([]string, 0, len(nodeList.Items))
+	for _, n := range nodeList.Items {
+		names = append(names, fmt.Sprintf("%s(rv=%s)", n.Name, n.ResourceVersion))
+	}
+	fmt.Printf("① List 返回 %d 个节点，列表的 resourceVersion = %s：%s\n",
+		len(nodeList.Items), nodeList.ResourceVersion, strings.Join(names, " "))
+
+	// ---------- 第 2 部分：Watch ----------
+	// Watch 返回的 watcher 里有一个 channel（ResultChan）。之后"服务器"每产生一个事件，事件就出现在这个 channel 里。
+	watcher, err := api.ListerWatcher().Watch(metav1.ListOptions{ResourceVersion: nodeList.ResourceVersion})
+	if err != nil {
+		panic(err)
+	}
+	events := watcher.ResultChan()
+
+	// 下面三行扮演"集群里发生了变化"。它们会往上面那个 channel 里各放一个事件。
+	api.Modify("node-a", func(n *corev1.Node) { n.Annotations = map[string]string{"demo": "1"} })
+	api.AddNode(fakeapi.Node("node-c", false))
+	api.DeleteNode("node-b")
+
+	fmt.Println("② 修改 node-a、新增 node-c、删除 node-b 之后，从事件流里读出 3 个事件：")
+	for i := 0; i < 3; i++ {
+		event := <-events
+		node := event.Object.(*corev1.Node)
+		fmt.Printf("   %-8s %-7s rv=%s\n", event.Type, node.Name, node.ResourceVersion)
+	}
+
+	// ---------- 第 3 部分：410 Gone ----------
+	// 真实的服务器发现客户端带的 resourceVersion 太旧时，会用一个 Error 事件结束这条 watch。
+	api.ExpireWatch()
+	event := <-events
+	status := event.Object.(*metav1.Status)
+	fmt.Printf("③ ExpireWatch 之后收到 %s 事件：code=%d reason=%s message=%q\n",
+		event.Type, status.Code, status.Reason, status.Message)
+
+	// Reflector（reflector.go 的 isExpiredError）就是这样判断的：
+	err = apierrors.FromObject(event.Object)
+	fmt.Printf("   apierrors.IsResourceExpired(err) = %v\n", apierrors.IsResourceExpired(err))
+
+	// ---------- 第 4 部分：带 sendInitialEvents 的 Watch（watch-list） ----------
+	// 客户端不先 List，而是在 Watch 请求里要求"先把现有对象都发给我"。
+	sendInitial := true
+	watcher, err = api.ListerWatcher().Watch(metav1.ListOptions{
+		SendInitialEvents:    &sendInitial,
+		ResourceVersionMatch: metav1.ResourceVersionMatchNotOlderThan,
+	})
+	if err != nil {
+		panic(err)
+	}
+	events = watcher.ResultChan()
+	fmt.Println("④ 带 sendInitialEvents=true 的 Watch：")
+	for {
+		event := <-events
+		switch event.Type {
+		case watch.Added:
+			node := event.Object.(*corev1.Node)
+			fmt.Printf("   %-8s %-7s rv=%s\n", event.Type, node.Name, node.ResourceVersion)
+		case watch.Bookmark:
+			node := event.Object.(*corev1.Node)
+			fmt.Printf("   %-8s 注解 %s=%q，表示初始数据已经发完\n", event.Type,
+				metav1.InitialEventsAnnotationKey, node.Annotations[metav1.InitialEventsAnnotationKey])
+		default:
+			fmt.Printf("   %s\n", event.Type)
+		}
+		if event.Type == watch.Bookmark {
+			break
+		}
+	}
+
+	// ---------- 第 5 部分：服务器记录了客户端发来的请求 ----------
+	lists, watches, opts := api.Stats()
+	fmt.Printf("⑤ 统计：List 被调用 %d 次，Watch 被调用 %d 次\n", lists, watches)
+	for i, o := range opts {
+		send := "false"
+		if o.SendInitialEvents != nil && *o.SendInitialEvents {
+			send = "true"
+		}
+		fmt.Printf("   Watch #%d 的参数：resourceVersion=%q sendInitialEvents=%s\n", i+1, o.ResourceVersion, send)
+	}
+}
+```
+
+```powershell
+go run ./fakeserver
+```
+
+实际输出：
+
+```
+① List 返回 2 个节点，列表的 resourceVersion = 2：node-a(rv=1) node-b(rv=2)
+② 修改 node-a、新增 node-c、删除 node-b 之后，从事件流里读出 3 个事件：
+   MODIFIED node-a  rv=3
+   ADDED    node-c  rv=4
+   DELETED  node-b  rv=2
+③ ExpireWatch 之后收到 ERROR 事件：code=410 reason=Expired message="too old resource version: 2 (5)"
+   apierrors.IsResourceExpired(err) = true
+④ 带 sendInitialEvents=true 的 Watch：
+   ADDED    node-a  rv=3
+   ADDED    node-c  rv=4
+   BOOKMARK 注解 k8s.io/initial-events-end="true"，表示初始数据已经发完
+⑤ 统计：List 被调用 1 次，Watch 被调用 2 次
+   Watch #1 的参数：resourceVersion="2" sendInitialEvents=false
+   Watch #2 的参数：resourceVersion="" sendInitialEvents=true
+```
+
+- **①** `List` 返回两个节点和一个版本号 2，也就是已经分配出去的最大版本号。
+- **②** 三次修改对应三个事件。`DELETED` 事件里的 node-b 带的 rv 仍然是 2，是它被删除之前的版本。
+- **③** `ExpireWatch` 发出的错误被 `apierrors.IsResourceExpired` 识别为「版本过期」，这就是 Reflector 重新 List 的依据。
+- **④** 带 `sendInitialEvents=true` 时，先收到全部对象的 `ADDED`，最后是带注解的 `BOOKMARK`。
+- **⑤** 服务器记下了两次 Watch 的参数。
+
+**自测**
+
+1. Reflector 为什么能直接使用这个假的服务器？
+2. `List` 返回的 `ResourceVersion` 为什么是 `nextRV - 1`，而不是 `nextRV`？
+3. 如果把 `fakeWatcher` 的 channel 改成没有缓冲的，可能出现什么问题？
+
+答案：
+
+1. Reflector 只依赖 `cache.ListerWatcher` 这个接口，它要求 `List` 和 `Watch` 两个方法。`*fakeapi.Server` 有同样签名的两个方法，在 Go 里自动算作实现了这个接口。
+2. `nextRV` 是下一个要分配的版本号，还没有被任何对象使用。客户端应该从「已经分配出去的最大版本号」开始 Watch，才不会漏掉中间的事件。
+3. `send` 是在持有 `s.mu` 的情况下向 channel 写的。没有缓冲时，只有正好有 goroutine 在读，写入才能完成。watch-list 模式下，`Watch` 在返回之前就要发送初始事件，这时客户端还没有拿到 watcher，不可能有人在读，于是 `Watch` 永远卡在那里，并且一直持有锁，其他方法也就都卡住了。逐句解释和两个实验见上面第 7 条「为什么 channel 要有缓冲」。
 
 ```go
 // reflector：用假的 API Server 驱动一个 Reflector，观察它往队列里放了什么。对应教程第 05 集。
@@ -799,6 +1327,162 @@ func describe(deltas cache.Deltas) string {
 | resync | 输出 ③ 的 `Sync` |
 | 410 Gone 之后重新 List | `api.ExpireWatch()` 和输出 ④ |
 
+**先读懂 `reflector/main.go`。** 这个程序启动一个 Reflector，把它接在上面那个假的服务器上，然后按固定的时刻做两件事：让服务器发生变化，查看队列里多了什么。程序里有两个 goroutine，各做各的事：
+
+```
+main goroutine（按剧本操作）                        Reflector goroutine
+    │                                                  │
+    │ go reflector.RunWithContext(ctx) ──────────────▶ │ 启动：List，把 3 个节点写进 fifo，然后开始 Watch
+    │                                                  │
+    │ 等 500 毫秒                                       │ 等待事件
+    │ popN(3)：取出事件，写进 store，打印                 │
+    │                                                  │
+    │ api.Modify ×3、AddNode、DeleteNode ─────────────▶ │ 从 watch 读到 5 个事件，写进 fifo
+    │ 等 500 毫秒                                       │
+    │ popN(3)                                          │
+    │                                                  │
+    │ 等 3 秒                                           │ resync 周期到了：往 fifo 写 Sync 事件
+    │ popN(3)                                          │
+    │                                                  │
+    │ api.ExpireWatch() ─────────────────────────────▶ │ 收到 410：重新 List，写进 fifo，重新 Watch
+    │ 等 3 秒                                           │
+    │ popN(3)                                          │
+    │ cancel() ───────────────────────────────────────▶ │ 退出
+    │ api.Stats()：打印统计                              │
+```
+
+| 图中的东西 | 是什么 |
+|---|---|
+| `api` | 假的服务器 |
+| `fifo` | 队列。Reflector 往里写，main 用 `Pop` 从里取 |
+| `store` | 本地缓存。main 在 `Pop` 里把取出的事件应用到它上面 |
+| `reflector` | 被观察的对象。它只做一件事：把服务器的数据搬进 `fifo` |
+| `ctx`、`cancel` | 通知 Reflector 退出的开关 |
+
+**逐段说明**
+
+1. **命令行参数和特性门控。**
+
+   ```go
+   watchList := flag.Bool("watchlist", false, "...")
+   flag.Parse()
+   os.Setenv("KUBE_FEATURE_WatchListClient", strconv.FormatBool(*watchList))
+   ```
+
+   `flag.Bool` 定义一个命令行参数：带 `-watchlist` 运行时它是 true，不带时是 false。client-go v0.36 的特性门控只能通过环境变量 `KUBE_FEATURE_<名称>` 修改，所以这里用 `os.Setenv` 设置环境变量。它必须在 client-go 第一次读取门控之前设置，所以放在程序的最前面。随后打印四个门控的当前值，用来确认设置已经生效。
+
+2. **创建三个对象。**
+
+   ```go
+   api := fakeapi.NewServer(...)
+   store := cache.NewIndexer(cache.DeletionHandlingMetaNamespaceKeyFunc, cache.Indexers{})
+   fifo := cache.NewDeltaFIFOWithOptions(cache.DeltaFIFOOptions{KnownObjects: store, EmitDeltaTypeReplaced: true})
+   ```
+
+   - `store` 是本地缓存。`NewIndexer` 的第一个参数决定「用什么当对象的 key」，这里用的是节点名；第二个参数是索引，演示用不到，传空。
+   - `fifo` 是队列。`KnownObjects: store` 把缓存告诉队列，队列在两个地方要用到它：`Replace` 时找出「缓存里有、新列表里没有」的对象，给它们发 `Deleted`；`Resync` 时遍历缓存里的每个对象，给它们发 `Sync`。不传的话，`Resync` 什么也不做。
+   - `EmitDeltaTypeReplaced: true` 让初次 List 写入队列的事件类型显示为 `Replaced`。不设置的话类型是 `Sync`，和后面 resync 产生的事件分不开。
+
+3. **创建 Reflector，在另一个 goroutine 里启动。**
+
+   ```go
+   reflector := cache.NewReflectorWithOptions(api.ListerWatcher(), &corev1.Node{}, fifo,
+   	cache.ReflectorOptions{ResyncPeriod: 3 * time.Second})
+
+   ctx, cancel := context.WithCancel(context.Background())
+   defer cancel()
+   go reflector.RunWithContext(ctx)
+   ```
+
+   `NewReflectorWithOptions` 的四个参数：数据从哪里来（假的服务器）、期望的事件类型（`Node`，Reflector 用它检查收到的事件，类型不对的事件被丢弃）、事件写到哪里（`fifo`）、选项（每 3 秒 resync 一次）。
+
+   `context.WithCancel` 产生一对东西：`ctx` 是一个「停止」信号，`cancel` 是发出这个信号的函数。`cancel()` 被调用之后，`ctx.Done()` 这个 channel 被关闭，所有把这个 `ctx` 传进去的函数都能察觉到该停了。
+
+   `go reflector.RunWithContext(ctx)` 前面的 `go` 表示新开一个 goroutine 来运行它，main 不等它，继续往下执行。`RunWithContext` 内部是一个循环：执行一轮 List 和 Watch，这一轮结束后再来一轮，直到 `ctx` 被取消。`defer cancel()` 保证 main 退出之前一定发出停止信号。
+
+4. **`pop` 和 `popN`：查看队列。**
+
+   ```go
+   _, err := fifo.Pop(func(obj interface{}, _ bool) error {
+   	deltas := obj.(cache.Deltas)
+   	for _, d := range deltas {
+   		switch d.Type {
+   		case cache.Sync, cache.Replaced, cache.Added, cache.Updated:
+   			if _, exists, _ := store.Get(d.Object); exists {
+   				_ = store.Update(d.Object)
+   			} else {
+   				_ = store.Add(d.Object)
+   			}
+   		case cache.Deleted:
+   			_ = store.Delete(d.Object)
+   		}
+   	}
+   	fmt.Printf("   Pop -> %v\n", describe(deltas))
+   	return nil
+   })
+   ```
+
+   `pop := func() {...}` 把一个匿名函数赋给变量 `pop`，之后用 `pop()` 调用它。
+
+   `fifo.Pop(处理函数)` 从队列里取出一个 key 的整列事件，交给处理函数。队列是空的时候，`Pop` 停在那里等，直到 Reflector 写入新的内容。处理函数做三件事：
+
+   - 把 `obj` 转换成 `cache.Deltas`。它是事件类型的切片，每个事件是「类型加对象」。
+   - 依次把每个事件应用到 `store` 上：对象已经存在就 `Update`，不存在就 `Add`，删除就 `Delete`。Informer 内部的 `processDeltas` 做的就是这件事，这里手写一遍，是为了让每一步都看得见。
+   - 打印这一列事件，然后 `return nil` 表示处理成功。
+
+   `popN(n)` 是连续调用 `pop()` n 次。这里每次都是 3，因为队列里一个 key 对应一列事件，而这几个时刻队列里都有 3 个 key。
+
+5. **五步操作。** main 按下面的时间线行动，具体见后面的表。
+
+6. **`describe`：把一列事件打印成一行。**
+
+   ```go
+   switch obj := d.Object.(type) {
+   case *corev1.Node:
+   	name = obj.Name
+   	parts = append(parts, fmt.Sprintf("%s rv=%s", d.Type, obj.ResourceVersion))
+   case cache.DeletedFinalStateUnknown:
+   	name = obj.Key
+   	parts = append(parts, fmt.Sprintf("%s(DeletedFinalStateUnknown)", d.Type))
+   default:
+   	parts = append(parts, string(d.Type))
+   }
+   ```
+
+   `switch obj := d.Object.(type)` 是按类型分支。`d.Object` 的类型是 `interface{}`，运行时它可能是 `*corev1.Node`，也可能是墓碑 `cache.DeletedFinalStateUnknown`。进入某个分支时，`obj` 已经是那个分支的类型，可以直接用 `obj.Name`。最后用 `strings.Join(parts, ", ")` 把所有事件的文字用逗号连起来，输出 `[Updated rv=4, Updated rv=5, Updated rv=6] node-a` 这样的格式。
+
+**把输出和代码对上。** 下表是不带 `-watchlist` 时，main 的每一步和 Reflector 的动作的对应关系：
+
+| 时刻 | main 做的事 | Reflector 做的事 | fifo 里多了什么 | 对应的输出 |
+|---|---|---|---|---|
+| 启动 | `go reflector.RunWithContext(ctx)` | 调用 List（第 1 次），把 3 个节点整体写入队列，然后调用 Watch（第 1 次，`resourceVersion=3`） | node-a、node-b、node-c 各一列 `Replaced` | |
+| 0.5 秒后 | `popN(3)` | 等待事件 | 被 main 取走 | ① 的三行 |
+| 紧接着 | `Modify` 三次、`AddNode`、`DeleteNode` | 从 watch 读到 5 个事件，写入队列 | node-a 一列 3 个 `Updated`；node-d 一列 `Added`；node-b 一列 `Deleted` | |
+| 再过 0.5 秒 | `popN(3)` | 等待事件 | 被 main 取走 | ② 的三行 |
+| 再过 3 秒 | `popN(3)` | resync 周期到了，调用 `fifo.Resync()` | node-a、node-c、node-d 各一列 `Sync` | ③ 的三行 |
+| 紧接着 | `api.ExpireWatch()` | 收到 410，这一轮结束。重新调用 List（第 2 次），整体写入队列，再调用 Watch（第 2 次，`resourceVersion=7`） | node-a、node-c、node-d 各一列 `Replaced` | |
+| 再过 3 秒 | `popN(3)`，打印 `store` 里的 key | 等待事件 | 被 main 取走 | ④ 的三行 |
+| 最后 | `cancel()`，`api.Stats()` | 退出 | | ⑤ |
+
+程序里的 `time.Sleep` 是在等 Reflector 把事情做完。main 没有办法知道 Reflector 什么时候写完，所以每一步都留出足够长的时间再去取。
+
+**这个程序里出现的 Go 写法。**
+
+| 写法 | 含义 |
+|---|---|
+| `flag.Bool("watchlist", false, "说明")`、`flag.Parse()` | 定义并解析命令行参数。`Parse` 要放在所有参数都定义完之后 |
+| `*watchList` | `flag.Bool` 返回的是指针，用 `*` 取出它指向的值 |
+| `os.Setenv("名字", "值")` | 设置环境变量 |
+| `ctx, cancel := context.WithCancel(context.Background())` | 创建一个可以取消的 context。`cancel()` 之后，`ctx.Done()` 被关闭，用它来通知其他 goroutine 停止 |
+| `defer cancel()` | main 返回时调用 `cancel`，保证一定发出停止信号 |
+| `go f()` | 新开一个 goroutine 运行 `f`，不等待它 |
+| `pop := func() {...}` | 把匿名函数赋给变量，之后用 `pop()` 调用 |
+| `fifo.Pop(func(obj interface{}, _ bool) error {...})` | 把一个函数作为参数传进去，由 `Pop` 在取出事件时调用它 |
+| `obj.(cache.Deltas)` | 类型断言：把 `interface{}` 转换成具体类型 |
+| `if _, exists, _ := store.Get(...); exists` | 函数返回三个值，只要中间的那个；`if` 可以先执行一条语句再判断 |
+| `switch obj := d.Object.(type)` | 按运行时的类型分支，进入分支时 `obj` 已经是对应的类型 |
+| `strings.Join(parts, ", ")` | 用分隔符把字符串切片连成一个字符串 |
+
 ### 验证
 
 ```powershell
@@ -838,7 +1522,7 @@ client-go 的特性门控：InOrderInformers=true（1.36 已锁定） AtomicFIFO
 - **①** 启动后 Reflector 先 List，把 3 个对象以 `Replaced` 的形式写入队列。第一批数据处理完之前 `HasSynced()` 是 false，之后变为 true。
 - **②** node-a 的三次修改在队列里排成一列，一次取出（这是 DeltaFIFO 的聚合行为，详见 1.4）。被删除的 node-b 携带的是它最后一次的状态，RV 是 2。
 - **③** 每过一个 resync 周期，缓存里已有的每个对象都收到一个 `Sync` 事件，对象本身没有变化。
-- **④** Watch 返回 410 之后，Reflector 重新 List，缓存里的 key 变成 `[node-a node-c node-d]`，node-b 被移除了。
+- **④** Watch 返回 410 之后，Reflector 重新 List，缓存里的 key 变成 `[node-a node-c node-d]`，node-b 被移除了（key 来自 map，打印的顺序每次运行可能不同）。
 - **⑤** 两次 Watch 都是从 List 返回的 RV 开始的，并且都带上了 `allowWatchBookmarks=true`。
 
 watch-list 路径只有最后的统计不同：
