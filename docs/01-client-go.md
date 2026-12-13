@@ -52,7 +52,7 @@ Reflector
    │
    │  ② 每个事件包装成一个 Delta：{类型, 对象}，放进队列
    ▼
-队列
+队列  ◀── resync 也往这里放事件，见 1.3 节末尾
    │
    │  ③ Pop：取出事件（经典模型按对象一次取一列，v1.36 默认一次取一个）
    ▼
@@ -85,11 +85,12 @@ WorkQueue（去重、延迟、限速）
 | ⑦ | key | `Get`、`Done`、`AddRateLimited`、`Forget` | `util/workqueue/queue.go` |
 | ⑧ | 读缓存不发网络请求；写操作是 HTTP 请求 | `Indexer.GetByKey`、`clientset` | 我们自己的代码 |
 
-三点需要先记住，后面各节会展开：
+四点需要先记住，后面各节会展开：
 
 1. **读和写走的是两条路。** ①到⑦ 全程只在本地内存里传递数据，只有第一次 List、断线重连和⑧里的写操作会访问 API Server。
 2. **队列里放的是 key，不是对象。** 事件发生的时间和处理它的时间之间有间隔，对象可能已经又变了。所以调谐时总是按 key 重新从缓存取最新的对象。
 3. **EventHandler 只负责入队。** 分析和执行都放在⑦之后的 worker 里。
+4. **进入队列的事件有两个来源。** 一个是 ① 里 API Server 的变化，另一个是 resync：每隔一个周期，把缓存里的对象重新放回队列一次。两者在队列里汇合，之后走同一条路。resync 不访问 API Server。
 
 ## 1.2 RESTClient：所有客户端的底座（第 03、04 集）
 
@@ -353,7 +354,7 @@ func NewReflector(lw ListerWatcher, expectedType interface{}, store Store, resyn
 | `lw` | 包含 `List` 和 `Watch` 两个方法的对象。Reflector 通过它访问 API Server |
 | `expectedType` | 期望处理的资源类型，例如 `&corev1.Node{}` |
 | `store` | 事件写入的地方，也就是 1.4 节的队列 |
-| `resyncPeriod` | 多久做一次全量重新同步；0 表示不做 |
+| `resyncPeriod` | 多久做一次 resync：把缓存里的对象重新投递一遍，不访问 API Server；0 表示不做 |
 
 v0.36 仍然保留这个函数，同时提供了带更多选项的 `cache.NewReflectorWithOptions`。
 
@@ -380,8 +381,8 @@ Watch（从 RV 开始）
  │  连接断开                          ──▶ 带着最近的 RV 重试 Watch
  │  以上重试之间的等待时间：800 毫秒起，每次翻倍，最长 30 秒
  ▼
-resync（每 resyncPeriod 一次）
- │  把队列里已知对象的 key 重新投递一遍（类型 Sync）
+resync（每 resyncPeriod 一次，只看本地缓存，不访问 API Server）
+ │  把缓存里的每个对象重新投递一遍（类型 Sync）：对象没有变化，也让下游再检查一次
 ```
 
 **为什么是 List 加 Watch，而不是只 Watch 或者轮询**
@@ -1534,6 +1535,229 @@ watch-list 路径只有最后的统计不同：
 ```
 
 List 的调用次数是 0：全量数据是通过带 `sendInitialEvents=true` 的 Watch 请求取得的。
+
+**resync 到底有什么用。** 输出 ③ 里，节点没有任何变化，却每 3 秒出现一遍 `Sync` 事件，对象和之前的完全一样。既然数据没变，这样做有什么意义？
+
+先看 resync 做了什么。到达 resync 周期时，Reflector 调用 `fifo.Resync()`（`delta_fifo.go`）：
+
+```
+fifo.Resync()
+ │  取出 KnownObjects（也就是本地缓存 store）里的每一个 key
+ │  对每个 key：从缓存里取出对象，往队列里放一个 Sync 事件
+ │  如果这个对象在队列里已经有事件在排队，就跳过它
+ ▼
+队列：node-a 的 [Sync]，node-c 的 [Sync]，node-d 的 [Sync]
+```
+
+整个过程有三个特点，都和 API Server 无关：
+
+| 特点 | 含义 |
+|---|---|
+| 只看本地缓存 | Sync 事件里的对象就是缓存里那一份，不是从 API Server 取的新数据 |
+| 不产生网络请求 | 不调用 List，也不调用 Watch |
+| 缓存里没有的对象不会被投递 | 它只遍历缓存里现有的 key |
+
+所以 resync 的作用不是「同步数据」，而是「让下游把每个对象重新处理一遍」。它不改变数据，改变的是处理的次数。
+
+**resync 在整个流程里的位置。** 把 1.1 节的全景图拿过来看：进入队列的事件有两个来源，一个是 API Server 的变化，另一个是 resync。两者在队列里汇合，之后走同一条路。resync 这条支线自己只有三步：
+
+```
+Reflector 里的定时器（每隔 ResyncPeriod 触发一次）
+   │
+   │  调用队列的 Resync()
+   ▼
+队列的 Resync()
+   │
+   │  遍历本地缓存（Indexer）里的每一个对象
+   ▼
+本地缓存：node-a、node-c、node-d
+   │
+   │  每个对象生成一个 Sync 事件，放回队列
+   ▼
+队列：[Sync node-a]、[Sync node-c]、[Sync node-d]
+   │
+   │  之后与普通事件走同一条路
+   ▼
+③ Pop ──▶ ④ 写回缓存 ──▶ ⑤ 回调 EventHandler ──▶ ⑥ 放进 WorkQueue ──▶ ⑦ worker 处理
+```
+
+对照 `reflector` 演示的输出，每一行来自哪条路：
+
+| 输出 | 来源 |
+|---|---|
+| ① 三行 `Replaced` | 启动时 List 得到的全量数据，经 ② 进入队列 |
+| ② `Updated`、`Added`、`Deleted` | Watch 收到的变化，经 ② 进入队列 |
+| ③ 三行 `Sync` | resync |
+| ④ 三行 `Replaced` | 410 之后重新取全量数据，又是一次 ① 和 ② |
+| ⑤ 统计 | 服务器记录下的 List、Watch 调用次数 |
+
+演示程序里没有 Informer、EventHandler 和 WorkQueue：`pop` 函数做的是 ③ 和 ④，`resync` 程序里的 `reconcile` 做的是 ⑦ 和 ⑧。
+
+**为什么需要「重新处理一遍」。** Watch 只在对象变化时产生事件。如果对象没有变化，但是控制器依赖的别的东西变了，控制器不会收到任何通知。下面的程序演示这种情况：控制器要为每个节点在监控系统里登记一个目标，有人手工把目标删掉了。节点本身没有变化，所以没有事件。
+
+```go
+// resync：resync 的作用。事件只在对象变化时产生；resync 让控制器每隔一个周期
+// 把缓存里的对象重新检查一遍，哪怕对象没有任何变化。对应教程第 05 集。
+//
+// 运行：go run ./resync
+package main
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/tools/cache"
+
+	"nodewatcher/internal/fakeapi"
+)
+
+// monitoring 表示「集群之外的东西」。假设控制器要为每个节点在监控系统里登记一个目标。
+// 监控系统不在 Watch 的范围里，它的变化不会产生任何事件。这里用一个 map 代表它。
+type monitoring map[string]bool
+
+// reconcile 是控制器对「一个节点」要做的事：保证这个节点的监控目标存在。
+func (m monitoring) reconcile(node string, event cache.DeltaType, at string) {
+	if m[node] {
+		fmt.Printf("%s 收到 %-8s 检查 %-7s：监控目标存在，不需要处理\n", at, event, node)
+		return
+	}
+	m[node] = true
+	fmt.Printf("%s 收到 %-8s 检查 %-7s：监控目标不存在，创建它\n", at, event, node)
+}
+
+func main() {
+	fmt.Println("========== 第一遍：resync 周期为 0（不做 resync） ==========")
+	run(0)
+	fmt.Println()
+	fmt.Println("========== 第二遍：resync 周期为 2 秒 ==========")
+	run(2 * time.Second)
+}
+
+// run 启动一个 Reflector，模拟「监控目标被手工删除」，然后观察控制器能不能自己恢复。
+func run(resyncPeriod time.Duration) {
+	started := time.Now()
+	api := fakeapi.NewServer(fakeapi.Node("node-a", true))
+	store := cache.NewIndexer(cache.DeletionHandlingMetaNamespaceKeyFunc, cache.Indexers{})
+	fifo := cache.NewDeltaFIFOWithOptions(cache.DeltaFIFOOptions{KnownObjects: store, EmitDeltaTypeReplaced: true})
+	reflector := cache.NewReflectorWithOptions(api.ListerWatcher(), &corev1.Node{}, fifo,
+		cache.ReflectorOptions{ResyncPeriod: resyncPeriod})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go reflector.RunWithContext(ctx)
+
+	mon := monitoring{}
+	// at 返回「启动之后过了多久」，精确到 0.5 秒。
+	at := func() string { return time.Since(started).Round(500 * time.Millisecond).String() }
+
+	// process 取出一列事件，应用到缓存上，然后对每个节点做一次检查。
+	// 队列是空的时候，Pop 会一直等。
+	process := func() {
+		_, err := fifo.Pop(func(obj interface{}, _ bool) error {
+			for _, d := range obj.(cache.Deltas) {
+				switch d.Type {
+				case cache.Sync, cache.Replaced, cache.Added, cache.Updated:
+					if _, exists, _ := store.Get(d.Object); exists {
+						_ = store.Update(d.Object)
+					} else {
+						_ = store.Add(d.Object)
+					}
+				case cache.Deleted:
+					_ = store.Delete(d.Object)
+				}
+				if node, ok := d.Object.(*corev1.Node); ok {
+					mon.reconcile(node.Name, d.Type, at())
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			panic(err)
+		}
+	}
+
+	process() // 启动时的全量数据
+
+	delete(mon, "node-a")
+	fmt.Printf("%s 有人在监控系统里手工删除了 node-a 的目标。节点本身没有变化，不会产生事件\n", at())
+
+	if resyncPeriod == 0 {
+		time.Sleep(5 * time.Second)
+		fmt.Printf("%s 结果：监控目标%s\n", at(), state(mon, "node-a"))
+	} else {
+		for i := 0; i < 2; i++ {
+			time.Sleep(resyncPeriod)
+			process()
+		}
+		fmt.Printf("%s 结果：监控目标%s\n", at(), state(mon, "node-a"))
+	}
+	cancel()
+}
+
+func state(m monitoring, node string) string {
+	if m[node] {
+		return "存在"
+	}
+	return "不存在"
+}
+```
+
+```powershell
+go run ./resync
+```
+
+实际输出（时间是从启动算起的）：
+
+```
+========== 第一遍：resync 周期为 0（不做 resync） ==========
+0s 收到 Replaced 检查 node-a ：监控目标不存在，创建它
+0s 有人在监控系统里手工删除了 node-a 的目标。节点本身没有变化，不会产生事件
+5s 结果：监控目标不存在
+
+========== 第二遍：resync 周期为 2 秒 ==========
+0s 收到 Replaced 检查 node-a ：监控目标不存在，创建它
+0s 有人在监控系统里手工删除了 node-a 的目标。节点本身没有变化，不会产生事件
+2s 收到 Sync     检查 node-a ：监控目标不存在，创建它
+4s 收到 Sync     检查 node-a ：监控目标存在，不需要处理
+4s 结果：监控目标存在
+```
+
+两遍运行用的是同一个控制器，唯一的区别是 `ResyncPeriod`：
+
+| | 第一遍：周期为 0 | 第二遍：周期为 2 秒 |
+|---|---|---|
+| 监控目标被手工删除之后 | 没有事件，控制器不知道 | 没有事件，控制器同样不知道 |
+| 之后发生了什么 | 什么都不发生 | 每隔 2 秒收到一次 `Sync`，检查时发现目标不存在，重新创建 |
+| 结果 | 目标一直不存在 | 2 秒之后恢复 |
+
+第二遍里 4 秒时的那次 `Sync` 也触发了检查，只是目标已经存在，所以没有动作。这就是 resync 的代价：每个周期，缓存里的每个对象都要被检查一次，即使什么都没变。
+
+**它能修复什么，不能修复什么**
+
+| 情况 | resync 能修复吗 | 原因 |
+|---|---|---|
+| 控制器处理某个对象时失败了，而对象之后没有再变化 | 能 | 下一次 resync 会把这个对象重新交给控制器 |
+| 控制器依赖的外部系统被手工改动，对象没有变化 | 能 | 同上，重新处理时会发现不一致 |
+| 控制器处理某个对象时崩溃了，重启之前这个对象的变化已经错过 | 能 | 重启后第一次 List 会拿到全部对象，不依赖 resync |
+| API Server 发出的变化事件在途中丢失 | 不能 | resync 投递的是缓存里的旧对象，丢失的变化不在缓存里。这种情况由 Reflector 重新 List 或重新建立 Watch 来修复 |
+| 本地缓存里的某个对象被意外删除 | 不能 | resync 只投递缓存里现有的对象 |
+| 本地缓存里的数据被改坏了 | 不能 | resync 投递的就是这份被改坏的数据 |
+
+后三种情况的共同点是「缓存里的数据本身错了」，修复它们必须重新从 API Server 取数据，也就是回到 1.3 节流程图里的 List 和 Watch。resync 管的是「数据是对的，但处理没有完成」。
+
+**周期怎么设**
+
+| 写法 | 效果 |
+|---|---|
+| `ResyncPeriod: 0`（默认值） | 不做 resync。只有对象变化时才有事件 |
+| `ResyncPeriod: 30 * time.Second` | 每 30 秒把缓存里的对象重新投递一遍 |
+| 周期设得很短 | 缓存里的对象越多、周期越短，每秒要重复处理的次数越多。client-go 对 SharedInformer 规定最小是 1 秒 |
+
+周期是「每类对象检查一遍的间隔」。有 10000 个节点、周期是 10 秒时，平均每秒要重复处理 1000 个对象，即使它们都没有变化。
+
+控制器内部通常还有一层 WorkQueue（1.7 节），它会把积压的重复通知合并成一个。我验证过这一点：resync 周期 1 秒，worker 每次处理要 2.5 秒，8 秒内 EventHandler 被调用了 9 次，worker 实际只处理了 3 次。所以 resync 带来的重复处理不会原样压到控制器上：同一个对象处理完之前到达的重复通知，都只算一次。
 
 ## 1.4 DeltaFIFO：按对象聚合事件（第 06 集）
 
@@ -2707,7 +2931,8 @@ func main() {
 	// ---------- 2. Informer：①②③④⑤ 都发生在它的内部 ----------
 	// factory 对每种资源只创建一个 Informer；再取一次拿到的是同一个对象，所以缓存是共享的（第 08 集）。
 	// 30 秒是 resync 周期：即使没有变化，也每隔 30 秒把缓存里的对象重新当成一次更新通知。
-	// 生产环境通常设 0（不做 resync），靠 List 和 Watch 保证最终一致。
+	// 它不访问 API Server，作用是让控制器定期把每个节点重新检查一遍（原因见 1.3 节末尾）。
+	// 设为 0 表示不做 resync，只有节点变化时才会处理。
 	factory := informers.NewSharedInformerFactory(clientSet, 30*time.Second)
 	nodeInformer := factory.Core().V1().Nodes().Informer()
 
@@ -2906,7 +3131,7 @@ go build
 做两个操作来确认整条链路是通的：
 
 1. 在 WSL 里执行 `kubectl --kubeconfig <你的 kubeconfig> label node <worker 节点名> test=1`。Windows 这边立刻多出一行这个节点的信息（上面输出的第三段），它的 `resourceVersion` 变成了 900。
-2. 不做任何操作，等待 30 秒。两个节点会被再打印一遍（最后两段），`resourceVersion` 没有变化。这是 resync 周期到了：Informer 把缓存里的对象重新通知了一次。
+2. 不做任何操作，等待 30 秒。两个节点会被再打印一遍（最后两段），`resourceVersion` 没有变化。这是 resync 周期到了：Informer 把缓存里的对象重新通知了一次，不访问 API Server（resync 的作用见 1.3 节末尾）。
 
 **常见错误与排查**
 
